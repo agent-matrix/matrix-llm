@@ -130,7 +130,7 @@ class TaskRoute:
             raise Unavailable("expired or withdrawn")
         return seconds
 
-    def _choices(self, model):
+    def _choices(self, model, *, streaming=False):
         if self._used:
             raise Unavailable("route already consumed")
         self._used = True
@@ -148,20 +148,24 @@ class TaskRoute:
             if not item or (pin and pin != key) or item.max_cost > remaining:
                 continue
             self._remaining()
+            factory = getattr(item.provider, "bind_stream", None) if streaming else None
+            if streaming and not callable(factory):
+                continue
             remaining -= item.max_cost
-            yield item, Attempt(
+            attempt = Attempt(
                 uuid4().hex,
                 key,
                 item.model,
                 "approved_local" if item.local else "approved_hosted",
                 item.max_cost,
             )
+            yield item, attempt, factory
         raise Unavailable("no eligible route")
 
     async def chat(
         self, *, model: str, messages: list[dict], temperature: float | None = None
     ) -> str:
-        for item, attempt in self._choices(model):
+        for item, attempt, _ in self._choices(model):
             timeout = self._remaining()
             self.attempts.append(attempt)
             try:
@@ -191,10 +195,7 @@ class TaskRoute:
 
     async def stream(self, *, model: str, messages: list[dict]):
         """An offering may bind one LM-045 stream. It cannot run its own fallback."""
-        for item, attempt in self._choices(model):
-            factory = getattr(item.provider, "bind_stream", None)
-            if not callable(factory):
-                continue
+        for item, attempt, factory in self._choices(model, streaming=True):
             emitted = False
             try:
                 session = factory(attempt.attempt_id)
